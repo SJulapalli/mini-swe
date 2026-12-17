@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mini-swe"
+version = "0.1.0"
+description = "A minimal coding agent whose only tool is bash."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["litellm>=1.0", "python-dotenv>=1.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+mini-swe = "mini_swe.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mini_swe"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
