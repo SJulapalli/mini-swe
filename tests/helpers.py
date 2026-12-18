@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import tempfile
+
+from mini_swe.sandbox import SandboxUnavailable, create_sandbox
+
 MARKER = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
 
 
@@ -25,3 +29,13 @@ class ScriptedModel:
         if len(self.calls) > len(self.replies):
             raise AssertionError(f"ScriptedModel queried {len(self.calls)} times; only {len(self.replies)} replies")
         return self.replies[len(self.calls) - 1]
+
+
+def sandbox_available() -> bool:
+    """Can a sandbox start here? False without bwrap on Linux, or inside another sandbox."""
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            create_sandbox(folder).close()
+        except SandboxUnavailable:
+            return False
+    return True

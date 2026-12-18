@@ -91,11 +91,17 @@ class Agent:
         self.n_steps = 0
 
     def render(self, template: str, **fields: object) -> str:
+        sandbox = self.env.sandbox
+        background_survives = sandbox is None or sandbox.background_survives
         defaults = {
             "cwd": self.env.cwd,
             "os": f"{platform.system()} {platform.release()}",
             "timeout": f"{self.config.timeout:g}",
             "step_limit": self.config.step_limit,
+            "sandbox": prompts.sandbox_rules(sandbox.network, sandbox.credentials) if sandbox else "",
+            "background": (
+                prompts.BACKGROUND_SURVIVES if background_survives else prompts.BACKGROUND_ENDS
+            ),
         }
         return template.format(**(defaults | fields))
 

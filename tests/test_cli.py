@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 from pathlib import Path
@@ -6,7 +7,19 @@ import pytest
 
 from mini_swe import cli
 
-from helpers import SUBMIT, ScriptedModel, bash
+from mini_swe.sandbox import SandboxUnavailable
+
+from helpers import SUBMIT, ScriptedModel, bash, sandbox_available
+
+HAS_SANDBOX = sandbox_available()
+needs_sandbox = pytest.mark.skipif(not HAS_SANDBOX, reason="no working sandbox here")
+
+
+@pytest.fixture(autouse=True)
+def run_without_sandbox_if_unavailable(monkeypatch):
+    """Let the tests that are not about the sandbox run on machines that have none."""
+    if not HAS_SANDBOX:
+        monkeypatch.setattr(cli, "create_sandbox", lambda *args, **kwargs: None)
 
 
 @pytest.fixture
@@ -164,13 +177,108 @@ def test_load_message_names_without_values(fake_model, capsys, tmp_path):
     assert SECRET not in captured.err + captured.out
 
 
-def test_agent_cannot_leak_env_file_secrets(fake_model, tmp_path):
+def test_env_file_secrets_redacted_without_sandbox(fake_model, tmp_path):
     path = write_default_env(f"MINI_SWE_MODEL=m\nANTHROPIC_API_KEY={SECRET}\n")
     fake_model["replies"] = [bash(f"cat {path}"), bash("echo ${ANTHROPIC_API_KEY:-unset}"), SUBMIT]
     out = tmp_path / "run.json"
-    assert cli.main(["--cwd", str(tmp_path), "--output", str(out), "t"]) == 0
+    assert cli.main(["--no-sandbox", "--cwd", str(tmp_path), "--output", str(out), "t"]) == 0
     saved = out.read_text()
     assert SECRET not in saved
     messages = json.loads(saved)["messages"]
     assert "ANTHROPIC_API_KEY=[REDACTED]" in messages[3]["content"]
     assert "unset" in messages[5]["content"]
+
+
+# --- sandbox --------------------------------------------------------------------------
+
+
+@needs_sandbox
+def test_env_file_unreadable_in_sandbox(fake_model, tmp_path):
+    path = write_default_env(f"MINI_SWE_MODEL=m\nANTHROPIC_API_KEY={SECRET}\n")
+    fake_model["replies"] = [bash(f"cat {path}; base64 < {path}"), SUBMIT]
+    out = tmp_path / "run.json"
+    assert cli.main(["--cwd", str(tmp_path), "--output", str(out), "t"]) == 0
+    assert fake_model["api_key"] == SECRET  # mini-swe itself still loaded it
+    observation = json.loads(out.read_text())["messages"][3]["content"]
+    encoded = base64.b64encode(path.read_bytes()).decode()
+    assert "ANTHROPIC_API_KEY" not in observation and encoded[:20] not in observation
+
+
+@needs_sandbox
+def test_sandboxed_by_default(fake_model, tmp_path, capsys):
+    outside, work = tmp_path / "outside", tmp_path / "work"
+    work.mkdir()
+    fake_model["replies"] = [bash(f"touch {outside}; touch inside"), SUBMIT]
+    assert cli.main(["--model", "m", "--cwd", str(work), "t"]) == 0
+    assert (work / "inside").exists() and not outside.exists()
+    err = capsys.readouterr().err
+    assert f"Sandbox: on. Writable: {work.resolve()}. Network: allowed. Credentials: blocked." in err
+
+
+def test_no_sandbox_flag(fake_model, tmp_path, capsys):
+    outside, work = tmp_path / "outside", tmp_path / "work"
+    work.mkdir()
+    fake_model["replies"] = [bash(f"touch {outside}"), SUBMIT]
+    # --read-credentials is redundant here, not an error
+    argv = ["--no-sandbox", "--read-credentials", "--model", "m", "--cwd", str(work), "t"]
+    assert cli.main(argv) == 0
+    assert outside.exists()
+    assert "Sandbox: OFF" in capsys.readouterr().err
+
+
+@needs_sandbox
+def test_network_and_credential_flags(fake_model, tmp_path, capsys):
+    argv = ["--no-network", "--read-credentials", "--model", "m", "--cwd", str(tmp_path), "t"]
+    assert cli.main(argv) == 0
+    assert "Network: blocked. Credentials: READABLE." in capsys.readouterr().err
+
+
+def test_no_network_needs_the_sandbox(fake_model, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--no-sandbox", "--no-network", "--model", "m", "t"])
+    assert exc.value.code != 0 and "--no-network" in capsys.readouterr().err
+    assert fake_model["name"] is None
+
+
+def test_unavailable_sandbox_stops_before_the_model(fake_model, monkeypatch, capsys):
+    def unavailable(*args, **kwargs):
+        raise SandboxUnavailable("`bwrap` was not found")
+
+    monkeypatch.setattr(cli, "create_sandbox", unavailable)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--model", "m", "t"])
+    err = capsys.readouterr().err
+    assert exc.value.code != 0 and "bwrap" in err and "--no-sandbox" in err
+    assert fake_model["name"] is None
+
+
+@needs_sandbox
+@pytest.mark.parametrize("error", [None, KeyboardInterrupt, RuntimeError])
+def test_temp_folder_always_removed(monkeypatch, tmp_path, error):
+    created = []
+    real = cli.create_sandbox
+    monkeypatch.setattr(cli, "create_sandbox", lambda *a, **k: created.append(real(*a, **k)) or created[-1])
+
+    class Model:
+        def query(self, messages):
+            assert Path(created[0].tmp).exists()
+            if error:
+                raise error
+            return SUBMIT
+
+    monkeypatch.setattr(cli, "LitellmModel", lambda name: Model())
+    try:
+        cli.main(["--model", "m", "--cwd", str(tmp_path), "t"])
+    except RuntimeError:
+        pass
+    assert not Path(created[0].tmp).exists()
+
+
+def test_output_never_written_through_a_planted_link(fake_model, tmp_path, capsys):
+    target, work = tmp_path / "zshrc", tmp_path / "work"
+    work.mkdir()
+    target.write_text("original")
+    fake_model["replies"] = [bash(f"ln -s {target} run.json"), SUBMIT]
+    cli.main(["--model", "m", "--cwd", str(work), "--output", str(work / "run.json"), "t"])
+    assert target.read_text() == "original"
+    assert "Could not save" in capsys.readouterr().err

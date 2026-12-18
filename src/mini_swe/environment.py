@@ -7,6 +7,8 @@ import signal
 import subprocess
 from typing import Mapping, Protocol, TypedDict
 
+from mini_swe.sandbox import Sandbox
+
 # Added to the inherited environment so commands never block on a pager or redraw progress bars.
 NONINTERACTIVE_ENV = {
     "PAGER": "cat",
@@ -38,6 +40,7 @@ class ExecutionResult(TypedDict):
 
 class Environment(Protocol):
     cwd: str
+    sandbox: Sandbox | None
 
     def execute(self, command: str) -> ExecutionResult: ...
 
@@ -48,6 +51,9 @@ class LocalEnvironment:
     `hidden_env` holds the values loaded from mini-swe's env file: those variables are
     removed from every command's environment, and their secret values are redacted from
     command output, so they never reach the model, the history, or the saved run.
+
+    Without a `sandbox`, commands have the user's full permissions. The CLI passes one by
+    default; code that builds this class directly has to do the same.
     """
 
     def __init__(
@@ -55,9 +61,11 @@ class LocalEnvironment:
         cwd: str | None = None,
         timeout: float = 60,
         hidden_env: Mapping[str, str] | None = None,
+        sandbox: Sandbox | None = None,
     ):
         self.cwd = os.path.abspath(cwd or os.getcwd())
         self.timeout = timeout
+        self.sandbox = sandbox
         hidden_env = hidden_env or {}
         self.hidden_keys = frozenset(hidden_env)
         # Longest first, so a secret containing another secret is replaced whole.
@@ -79,12 +87,15 @@ class LocalEnvironment:
     def execute(self, command: str) -> ExecutionResult:
         # PWD makes `pwd` report cwd as given rather than with symlinks resolved.
         env = os.environ | NONINTERACTIVE_ENV | {"PWD": self.cwd}
+        env = {k: v for k, v in env.items() if k not in self.hidden_keys}
+        argv = ["/bin/bash", "-c", command]
+        if self.sandbox:
+            env = {k: v for k, v in (env | self.sandbox.env).items() if v is not None}
+            argv = self.sandbox.wrap(argv)
         proc = subprocess.Popen(
-            command,
-            shell=True,
-            executable="/bin/bash",
+            argv,
             cwd=self.cwd,
-            env={k: v for k, v in env.items() if k not in self.hidden_keys},
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
